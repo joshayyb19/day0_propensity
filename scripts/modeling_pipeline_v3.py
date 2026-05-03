@@ -250,7 +250,7 @@ def prepare_xgb_matrix(
 
 
 def align_xgb_categories(matrices: Sequence[pd.DataFrame], categorical_features: Sequence[str]) -> None:
-    """Align pandas category levels across train, validation, and OOT matrices."""
+    """Align pandas category levels across train/validation matrices only."""
     for col in categorical_features:
         all_categories = sorted(
             set().union(*[set(matrix[col].cat.categories) for matrix in matrices])
@@ -736,7 +736,10 @@ def main() -> None:
     X_train_xgb = prepare_xgb_matrix(train_df, final_features, final_categorical)
     X_val_xgb = prepare_xgb_matrix(val_df, final_features, final_categorical)
     X_test_xgb = prepare_xgb_matrix(oot2_df, final_features, final_categorical)
-    align_xgb_categories([X_train_xgb, X_val_xgb, X_test_xgb], final_categorical)
+    # Align category levels using train + validation only.
+    # OOT2 may contain unseen categories; XGBoost handles those as missing/unseen
+    # under native categorical processing.
+    align_xgb_categories([X_train_xgb, X_val_xgb], final_categorical)
 
     X_train_lr = train_df[final_features].copy()
     X_val_lr = val_df[final_features].copy()
@@ -754,6 +757,9 @@ def main() -> None:
     # ========================================================
     section("PHASE 6 — WALK-FORWARD CV STABILITY")
 
+    # Intentional: this stability diagnostic uses the full historical main file
+    # (including post-validation rows). Final model evaluation is still done on
+    # the separate OOT2 holdout.
     wf_df = main_df[[TARGET, TS_COL] + final_features].copy()
     for col in final_categorical:
         wf_df[col] = pd.to_numeric(wf_df[col], errors="raise").astype(int).astype("category")
@@ -869,17 +875,13 @@ def main() -> None:
         **xgb_final_params,
     )
 
-    # Try early stopping where supported; fall back cleanly otherwise.
-    try:
-        xgb_final.set_params(early_stopping_rounds=30)
-        xgb_final.fit(
-            X_train_xgb,
-            y_train,
-            eval_set=[(X_val_xgb, y_val)],
-            verbose=False,
-        )
-    except TypeError:
-        xgb_final.fit(X_train_xgb, y_train, verbose=False)
+    xgb_final.fit(
+        X_train_xgb,
+        y_train,
+        eval_set=[(X_val_xgb, y_val)],
+        early_stopping_rounds=30,
+        verbose=False,
+    )
 
     xgb_val_uncalibrated = xgb_final.predict_proba(X_val_xgb)[:, 1]
     print(f"Validation PR-AUC before calibration: {average_precision_score(y_val, xgb_val_uncalibrated):.4f}")
@@ -1059,6 +1061,7 @@ def main() -> None:
         print(f"  {label}: {path}")
 
     # Compute SHAP for every OOT2 row for top-3 CRM reasons.
+    print(f"Running full OOT2 SHAP pass on {len(X_test_xgb):,} rows...")
     shap_all = explain_tree_model_shap(
         model=xgb_final,
         X_sample=X_test_xgb,
